@@ -1,38 +1,34 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
-  Layout,
-  Card,
   Button,
-  Input,
   Space,
   Typography,
-  Steps,
-  message,
-  Spin,
-  Row,
-  Col,
-  Divider,
-  Timeline,
-  Badge,
+  message as antMessage,
+  Dropdown,
+  Input,
   Progress,
-  Alert,
-  List,
   Tag,
-  Tooltip
+  Divider,
 } from 'antd';
 import {
+  ClearOutlined,
+  SettingOutlined,
+  RobotOutlined,
+  MoreOutlined,
+  BulbOutlined,
+  CodeOutlined,
+  EditOutlined,
+  FileTextOutlined,
+  HistoryOutlined,
+  UploadOutlined,
   SendOutlined,
   ReloadOutlined,
-  RobotOutlined,
-  FileTextOutlined,
   CheckCircleOutlined,
-  ClockCircleOutlined,
-  UploadOutlined,
-  BulbOutlined,
   DownloadOutlined,
   CopyOutlined,
-  EditOutlined
+  ArrowDownOutlined,
 } from '@ant-design/icons';
+import { v4 as uuidv4 } from 'uuid';
 import type { UploadFile } from 'antd';
 
 import FileUpload from '@/components/FileUpload';
@@ -40,79 +36,131 @@ import AgentMessage from '@/components/AgentMessage';
 import PageLayout from '@/components/PageLayout';
 import MarkdownRenderer from '@/components/MarkdownRenderer';
 
-const { Content } = Layout;
-const { TextArea } = Input;
 const { Title, Text } = Typography;
-const { Step } = Steps;
+const { TextArea } = Input;
 
-// 简单的类型定义
+// 智能体消息数据接口
 interface AgentMessageData {
   id: string;
   content: string;
-  agentType: string;
+  agentType: 'requirement_agent' | 'testcase_agent' | 'user_proxy';
   agentName: string;
   timestamp: string;
   roundNumber: number;
 }
 
-interface TestCase {
-  id: string;
-  title: string;
-  description: string;
-  steps: string[];
-  expectedResult: string;
-  priority: 'high' | 'medium' | 'low';
-  category: string;
-}
-
-// SSE消息类型 - 根据后端接口重新定义
+// SSE消息类型接口
 interface SSEMessage {
   type?: string; // 消息类型: 'text_message', 'streaming_chunk', 'task_result', 'error'
   source?: string; // 消息来源: '需求分析智能体', '测试用例生成智能体'等
   content: string; // 消息内容
   conversation_id?: string; // 对话ID
-  message_type?: string; // 业务类型: '用户需求', '文档解析结果', '需求分析', '测试用例生成', 'streaming_chunk'
+  message_type?: string; // 业务类型: '用户需求', '文档解析结果', '需求分析', '测试用例生成'
   timestamp?: string; // 时间戳
   is_final?: boolean; // 是否最终消息
   is_complete?: boolean; // 是否完成（兼容性）
 }
 
-// 根据智能体名称获取类型
-const getAgentTypeFromSource = (source: string): 'requirement_agent' | 'testcase_agent' | 'user_proxy' => {
-  if (source.includes('需求分析智能体')) {
-    return 'requirement_agent';
-  } else if (source.includes('测试用例生成智能体') || source.includes('用例评审优化智能体') || source.includes('结构化入库智能体')) {
-    return 'testcase_agent';
-  } else {
-    return 'user_proxy';
-  }
-};
-
 const TestCasePage: React.FC = () => {
-  // 简化的状态管理
-  const [streamingContent, setStreamingContent] = useState<string>('');
-  const [currentAgent, setCurrentAgent] = useState<string>('');
-  const [loading, setLoading] = useState<boolean>(false);
-  const [streamError, setStreamError] = useState<string | null>(null);
-  const [agentStreamingMap, setAgentStreamingMap] = useState<Record<string, string>>({});
-
   // 基础状态
-  const [currentStep, setCurrentStep] = useState(0);
   const [conversationId, setConversationId] = useState<string>('');
+  const [loading, setLoading] = useState(false);
+  const [currentStep, setCurrentStep] = useState(0);
   const [roundNumber, setRoundNumber] = useState(1);
   const [textContent, setTextContent] = useState('');
   const [selectedFiles, setSelectedFiles] = useState<UploadFile[]>([]);
-  const [agentMessages, setAgentMessages] = useState<AgentMessageData[]>([]);
   const [userFeedback, setUserFeedback] = useState('');
   const [isComplete, setIsComplete] = useState(false);
   const [analysisProgress, setAnalysisProgress] = useState(0);
+
+  // 流式输出状态
+  const [currentAgent, setCurrentAgent] = useState<string>('');
+  const [agentMessages, setAgentMessages] = useState<AgentMessageData[]>([]);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [agentStreamingMap, setAgentStreamingMap] = useState<Record<string, string>>({});
+
+  // 反馈状态
+  const [waitingForFeedback, setWaitingForFeedback] = useState<boolean>(false);
+
+  // 保存的测试用例内容（用于反馈后恢复）
+  const [savedTestcaseContent, setSavedTestcaseContent] = useState<string>('');
+
+  // 滚动控制状态
+  const [autoScroll, setAutoScroll] = useState<boolean>(true);
+  const [userScrolled, setUserScrolled] = useState<boolean>(false);
+
+  // 引用
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const savedTestcaseContentRef = useRef<string>(''); // 使用ref保存测试用例内容
 
   const maxRounds = 3;
 
-  // 智能体显示相关的辅助函数
+  // 滚动到底部
+  const scrollToBottom = () => {
+    if (autoScroll && !userScrolled) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  };
+
+  // 检测用户是否手动滚动
+  const handleScroll = () => {
+    if (scrollContainerRef.current) {
+      const { scrollTop, scrollHeight, clientHeight } = scrollContainerRef.current;
+      const isAtBottom = scrollHeight - scrollTop - clientHeight < 50; // 50px 容差
+
+      if (!isAtBottom && !userScrolled) {
+        setUserScrolled(true);
+        setAutoScroll(false);
+      } else if (isAtBottom && userScrolled) {
+        setUserScrolled(false);
+        setAutoScroll(true);
+      }
+    }
+  };
+
+  // 只在流式输出时自动滚动
+  useEffect(() => {
+    if (currentAgent && autoScroll) {
+      scrollToBottom();
+    }
+  }, [agentMessages, currentAgent, autoScroll]);
+
+  // 初始化对话ID
+  useEffect(() => {
+    if (!conversationId) {
+      setConversationId(uuidv4());
+    }
+  }, []);
+
+  // 清理 EventSource
+  useEffect(() => {
+    return () => {
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+      }
+    };
+  }, []);
+
+  // 处理错误
+  useEffect(() => {
+    if (streamError) {
+      antMessage.error(`生成失败: ${streamError}`);
+      setAnalysisProgress(0);
+    }
+  }, [streamError]);
+
+  // 文件变化处理
+  const handleFilesChange = (files: UploadFile[]) => {
+    setSelectedFiles(files);
+    if (files.length > 0 && currentStep === 0) {
+      setCurrentStep(0);
+    }
+  };
+
+  // 获取智能体显示名称
   const getAgentDisplayName = (agentType: string, agentName: string): string => {
-    // 根据智能体名称或类型返回简洁的显示名称
     if (agentName.includes('需求分析') || agentType === 'requirement_agent') {
       return '需求分析师';
     } else if (agentName.includes('测试用例') || agentName.includes('优化') || agentName.includes('结构化') || agentType === 'testcase_agent') {
@@ -120,199 +168,120 @@ const TestCasePage: React.FC = () => {
     } else if (agentName.includes('用户') || agentType === 'user_proxy') {
       return '用户代理';
     } else {
-      // 特殊命名的智能体
-      switch (agentName) {
-        case 'testcase_generator':
-          return '测试用例专家';
-        case 'requirement_analyst':
-          return '需求分析师';
-        case 'feedback_processor':
-          return '反馈处理器';
-        case 'system':
-          return '系统';
-        default:
-          return '智能助手';
-      }
+      return '智能助手';
     }
   };
 
-  // 获取简化的智能体显示名称（用于流式输出）
-  const getSimplifiedAgentName = (agentName: string): string => {
-    if (agentName.includes('需求分析智能体')) {
-      return '需求分析师';
-    } else if (agentName.includes('测试用例生成智能体')) {
-      return '测试用例专家';
-    } else if (agentName.includes('用例评审优化智能体')) {
-      return '测试用例专家';
-    } else if (agentName.includes('结构化入库智能体')) {
-      return '测试用例专家';
-    } else {
-      return getAgentDisplayName(getAgentTypeFromSource(agentName), agentName);
-    }
-  };
-
-  // 判断是否应该显示流式输出（避免冗余显示）
-  const shouldShowStreamingOutput = (agentName: string): boolean => {
-    // 只显示主要的智能体流式输出
-    return agentName.includes('需求分析智能体') ||
-           agentName.includes('测试用例生成智能体') ||
-           agentName.includes('用例评审优化智能体') ||
-           agentName.includes('结构化入库智能体');
-  };
-
-  // 判断是否应该在消息列表中显示（避免重复显示）
-  const shouldShowInMessageList = (agentName: string): boolean => {
-    // 过滤掉一些中间步骤的智能体，只显示有价值的结果
-    return !agentName.includes('结果收集') &&
-           !agentName.includes('消息收集') &&
-           !agentName.includes('流式生成');
-  };
-
-  const getAgentColor = (agentType: string, agentName: string): string => {
-    switch (agentName) {
-      case 'testcase_generator':
+  // 获取智能体颜色配置
+  const getAgentColor = (agentType: string): string => {
+    switch (agentType) {
+      case 'requirement_agent':
+        return '#722ed1';
+      case 'testcase_agent':
         return '#52c41a';
       case 'user_proxy':
         return '#1890ff';
-      case 'requirement_analyst':
-        return '#722ed1';
-      case 'feedback_processor':
-        return '#fa8c16';
-      case 'system':
-        return '#8c8c8c';
       default:
-        switch (agentType) {
-          case 'testcase_agent':
-            return '#52c41a';
-          case 'requirement_agent':
-            return '#722ed1';
-          case 'user_proxy':
-            return '#1890ff';
-          default:
-            return '#8c8c8c';
-        }
+        return '#8c8c8c';
     }
   };
 
-  const getAgentBackground = (agentType: string, agentName: string): string => {
-    switch (agentName) {
-      case 'testcase_generator':
+  const getAgentBackground = (agentType: string): string => {
+    switch (agentType) {
+      case 'requirement_agent':
+        return '#f9f0ff';
+      case 'testcase_agent':
         return '#f6ffed';
       case 'user_proxy':
         return '#e6f7ff';
-      case 'requirement_analyst':
-        return '#f9f0ff';
-      case 'system':
-        return '#f5f5f5';
       default:
-        switch (agentType) {
-          case 'testcase_agent':
-            return '#f6ffed';
-          case 'requirement_agent':
-            return '#f9f0ff';
-          case 'user_proxy':
-            return '#e6f7ff';
-          default:
-            return '#f5f5f5';
-        }
+        return '#f5f5f5';
     }
   };
 
-  const getAgentBorderColor = (agentType: string, agentName: string): string => {
-    switch (agentName) {
-      case 'testcase_generator':
+  const getAgentBorderColor = (agentType: string): string => {
+    switch (agentType) {
+      case 'requirement_agent':
+        return '#d3adf7';
+      case 'testcase_agent':
         return '#b7eb8f';
       case 'user_proxy':
         return '#91d5ff';
-      case 'requirement_analyst':
-        return '#d3adf7';
-      case 'system':
-        return '#d9d9d9';
       default:
-        switch (agentType) {
-          case 'testcase_agent':
-            return '#b7eb8f';
-          case 'requirement_agent':
-            return '#d3adf7';
-          case 'user_proxy':
-            return '#91d5ff';
-          default:
-            return '#d9d9d9';
-        }
+        return '#d9d9d9';
     }
   };
 
-  const getAgentTagColor = (agentType: string, agentName: string): string => {
-    switch (agentName) {
-      case 'testcase_generator':
+  const getAgentTagColor = (agentType: string): string => {
+    switch (agentType) {
+      case 'requirement_agent':
+        return 'purple';
+      case 'testcase_agent':
         return 'green';
       case 'user_proxy':
         return 'blue';
-      case 'requirement_analyst':
-        return 'purple';
-      case 'system':
-        return 'default';
       default:
-        switch (agentType) {
-          case 'testcase_agent':
-            return 'green';
-          case 'requirement_agent':
-            return 'purple';
-          case 'user_proxy':
-            return 'blue';
-          default:
-            return 'default';
+        return 'default';
+    }
+  };
+
+  // 处理文件上传
+  const handleFileUpload = async (file: File): Promise<boolean> => {
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('conversation_id', conversationId);
+
+      const response = await fetch('/api/testcase/upload', {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!response.ok) {
+        throw new Error(`文件上传失败: ${response.status}`);
+      }
+
+      const result = await response.json();
+      console.log('文件上传成功:', result);
+      antMessage.success(`文件 ${file.name} 上传成功`);
+      return true;
+    } catch (error: any) {
+      console.error('文件上传失败:', error);
+      antMessage.error(`文件上传失败: ${error.message}`);
+      return false;
+    }
+  };
+
+  // 处理多个文件上传
+  const handleMultipleFileUpload = async (): Promise<boolean> => {
+    if (selectedFiles.length === 0) return true;
+
+    try {
+      const uploadPromises = selectedFiles.map(async (file) => {
+        if (file.originFileObj) {
+          return await handleFileUpload(file.originFileObj);
         }
+        return false;
+      });
+
+      const results = await Promise.all(uploadPromises);
+      const successCount = results.filter(Boolean).length;
+
+      if (successCount === selectedFiles.length) {
+        antMessage.success(`成功上传 ${successCount} 个文件`);
+        return true;
+      } else {
+        antMessage.warning(`上传完成，成功 ${successCount}/${selectedFiles.length} 个文件`);
+        return successCount > 0;
+      }
+    } catch (error: any) {
+      console.error('批量文件上传失败:', error);
+      antMessage.error('批量文件上传失败');
+      return false;
     }
   };
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  };
-
-  // 移除Hook依赖的useEffect，现在直接在SSE处理中更新状态
-
-  // 处理错误
-  useEffect(() => {
-    if (streamError) {
-      message.error(`生成失败: ${streamError}`);
-      setAnalysisProgress(0);
-    }
-  }, [streamError]);
-
-  useEffect(() => {
-    scrollToBottom();
-  }, [agentMessages]);
-
-  // 监控流式状态变化
-  useEffect(() => {
-    console.log('🔥 流式状态变化:', {
-      currentAgent,
-      streamingContentLength: streamingContent.length,
-      streamingContent: streamingContent.substring(0, 50) + '...',
-      shouldShowStreaming: !!currentAgent,
-      streamingContentExists: !!streamingContent
-    });
-  }, [currentAgent, streamingContent]);
-
-  const handleFilesChange = (files: UploadFile[]) => {
-    setSelectedFiles(files);
-    // 当有文件上传时，自动激活第一步
-    if (files.length > 0 && currentStep === 0) {
-      setCurrentStep(0);
-    }
-  };
-
-  // 辅助函数：根据智能体来源获取智能体类型（保留，用于兼容性）
-  const getAgentTypeFromSource = (source: string): AgentType => {
-    if (source.includes('需求分析')) return 'requirement_agent';
-    if (source.includes('测试用例生成')) return 'testcase_agent';
-    if (source.includes('评审') || source.includes('优化')) return 'review_agent';
-    if (source.includes('存储') || source.includes('数据库')) return 'storage_agent';
-    return 'testcase_agent'; // 默认类型
-  };
-
-  // SSE处理函数 - 根据后端接口重新实现
+  // SSE处理函数
   const processSSEStream = async (reader: ReadableStreamDefaultReader<Uint8Array>) => {
     const decoder = new TextDecoder();
     let buffer = '';
@@ -337,57 +306,37 @@ const TestCasePage: React.FC = () => {
               type: data.type,
               message_type: data.message_type,
               source: data.source,
-              content_length: data.content?.length,
-              is_final: data.is_final
+              content_length: data.content?.length
             });
 
             // 更新conversation_id（如果还没有设置）
             if (data.conversation_id && !conversationId) {
-              console.log('📋 设置conversation_id:', data.conversation_id);
               setConversationId(data.conversation_id);
             }
 
-            // 根据后端接口逻辑处理不同类型的消息
+            // 简化的消息处理逻辑
             if (data.type === 'text_message') {
-              // 处理text_message类型的消息
-              console.log('📝 处理text_message:', data.message_type, data.source);
-
-              if (data.message_type === '用户需求') {
-                // 用户模块: 用户需求
-                console.log('👤 处理用户需求消息');
+              // 用户模块消息
+              if (data.message_type === '用户需求' || data.message_type === '文档解析结果') {
                 const userMessage: AgentMessageData = {
-                  id: `user_requirement_${Date.now()}_${Math.random()}`,
-                  content: data.content,
+                  id: `user_${Date.now()}_${Math.random()}`,
+                  content: `## 📋 ${data.message_type}\n\n${data.content || ''}`,
                   agentType: 'user_proxy',
                   agentName: '用户模块',
                   timestamp: data.timestamp || new Date().toISOString(),
                   roundNumber: roundNumber
                 };
                 setAgentMessages(prev => [...prev, userMessage]);
-
-              } else if (data.message_type === '文档解析结果') {
-                // 用户模块: 文档解析结果
-                console.log('📄 处理文档解析结果消息');
-                const docMessage: AgentMessageData = {
-                  id: `doc_analysis_${Date.now()}_${Math.random()}`,
-                  content: data.content,
-                  agentType: 'user_proxy',
-                  agentName: '用户模块',
-                  timestamp: data.timestamp || new Date().toISOString(),
-                  roundNumber: roundNumber
-                };
-                setAgentMessages(prev => [...prev, docMessage]);
+                setAnalysisProgress(data.message_type === '用户需求' ? 20 : 30);
 
               } else if (data.message_type === '需求分析') {
                 // 需求分析智能体的完整输出
-                console.log('🧠 处理需求分析完整消息');
-
-                // 获取该智能体累积的流式内容
-                const agentStreamContent = agentStreamingMap[data.source] || '';
-                const finalContent = agentStreamContent.trim() || data.content;
+                console.log('🧠 需求分析完成，显示最终结果');
+                const agentStreamContent = agentStreamingMap[data.source || ''] || '';
+                const finalContent = agentStreamContent.trim() || data.content || '';
 
                 const analysisMessage: AgentMessageData = {
-                  id: `requirement_analysis_${Date.now()}_${Math.random()}`,
+                  id: `requirement_final_${roundNumber}`,
                   content: finalContent,
                   agentType: 'requirement_agent',
                   agentName: '需求分析师',
@@ -395,50 +344,97 @@ const TestCasePage: React.FC = () => {
                   roundNumber: roundNumber
                 };
 
-                // 检查是否已经存在相同的消息（避免重复）
                 setAgentMessages(prev => {
-                  const existingIndex = prev.findIndex(msg =>
-                    msg.agentType === 'requirement_agent' &&
-                    msg.roundNumber === roundNumber &&
-                    Math.abs(Date.now() - new Date(msg.timestamp).getTime()) < 10000
-                  );
-
-                  if (existingIndex >= 0) {
-                    // 更新现有消息
-                    const updated = [...prev];
-                    updated[existingIndex] = { ...updated[existingIndex], content: finalContent };
-                    console.log('📝 更新需求分析消息');
-                    return updated;
-                  } else {
-                    // 添加新消息
-                    console.log('📝 添加需求分析消息');
-                    return [...prev, analysisMessage];
-                  }
+                  // 移除流式消息，添加最终消息
+                  const filtered = prev.filter(msg => msg.id !== `requirement_streaming_${roundNumber}`);
+                  return [...filtered, analysisMessage];
                 });
 
                 // 清理该智能体的流式内容
                 setAgentStreamingMap(prev => {
                   const updated = { ...prev };
-                  delete updated[data.source];
+                  delete updated[data.source || ''];
                   return updated;
                 });
 
-                // 清空流式显示
                 if (currentAgent === '需求分析师') {
-                  setStreamingContent('');
                   setCurrentAgent('');
                 }
+                setAnalysisProgress(70);
 
-              } else if (data.message_type === '测试用例生成') {
-                // 测试用例生成智能体的完整输出
-                console.log('🧪 处理测试用例生成完整消息');
+              } else if (data.message_type === '测试用例生成' || data.message_type === '测试用例优化') {
+                // 测试用例生成/优化智能体的完整输出
+                console.log('🎯 测试用例处理完成，显示最终结果');
+                console.log('📊 当前轮次:', roundNumber, '数据来源:', data.source);
+                console.log('📊 agentStreamingMap:', agentStreamingMap);
+                console.log('📊 当前所有消息:', agentMessages.map(msg => ({
+                  id: msg.id,
+                  agentType: msg.agentType,
+                  roundNumber: msg.roundNumber,
+                  contentLength: msg.content.length
+                })));
 
-                // 获取该智能体累积的流式内容
-                const agentStreamContent = agentStreamingMap[data.source] || '';
-                const finalContent = agentStreamContent.trim() || data.content;
+                // 获取流式内容，优先使用保存的内容
+                let agentStreamContent = agentStreamingMap[data.source || ''] || '';
+                console.log('📊 从agentStreamingMap获取的内容长度:', agentStreamContent.length);
+                console.log('📊 保存的测试用例内容长度:', savedTestcaseContent.length);
+                console.log('📊 保存的测试用例内容预览:', savedTestcaseContent.substring(0, 100) + '...');
+
+                // 如果当前轮次没有流式内容，优先使用ref中保存的内容
+                if (!agentStreamContent && savedTestcaseContentRef.current) {
+                  agentStreamContent = savedTestcaseContentRef.current;
+                  console.log('💾 使用ref中保存的测试用例内容，长度:', agentStreamContent.length);
+                } else if (!agentStreamContent && savedTestcaseContent) {
+                  agentStreamContent = savedTestcaseContent;
+                  console.log('💾 使用state中保存的测试用例内容，长度:', agentStreamContent.length);
+                }
+
+                // 如果还是没有内容，尝试查找现有消息
+                if (!agentStreamContent) {
+                  console.log('🔍 agentStreamingMap中没有内容，查找现有消息...');
+
+                  // 查找现有消息中最新的测试用例内容（包括流式消息）
+                  const testcaseMessages = agentMessages
+                    .filter(msg => msg.agentType === 'testcase_agent')
+                    .sort((a, b) => b.roundNumber - a.roundNumber);
+
+                  console.log('📋 找到的测试用例消息:', testcaseMessages.map(msg => ({
+                    id: msg.id,
+                    roundNumber: msg.roundNumber,
+                    contentLength: msg.content.length,
+                    contentPreview: msg.content.substring(0, 100) + '...'
+                  })));
+
+                  if (testcaseMessages.length > 0) {
+                    agentStreamContent = testcaseMessages[0].content;
+                    console.log('📋 使用现有测试用例内容，长度:', agentStreamContent.length);
+                  }
+                }
+
+                // 如果还是没有内容，尝试从所有智能体的流式内容中查找
+                if (!agentStreamContent) {
+                  console.log('🔍 仍然没有内容，检查所有agentStreamingMap条目...');
+                  Object.keys(agentStreamingMap).forEach(key => {
+                    console.log(`📊 agentStreamingMap[${key}]:`, agentStreamingMap[key].length, '字符');
+                    if (agentStreamingMap[key] && agentStreamingMap[key].length > 100) {
+                      agentStreamContent = agentStreamingMap[key];
+                      console.log('📋 使用agentStreamingMap中的内容:', key, '长度:', agentStreamContent.length);
+                    }
+                  });
+                }
+
+                // 优先使用流式内容，如果没有则使用data.content，但要避免使用用户反馈内容
+                let finalContent = agentStreamContent.trim();
+                if (!finalContent && data.content && data.content !== '同意' && data.content !== '不同意') {
+                  finalContent = data.content;
+                  console.log('📋 使用data.content作为最终内容，长度:', finalContent.length);
+                }
+
+                console.log('📝 最终内容长度:', finalContent.length);
+                console.log('📝 最终内容预览:', finalContent.substring(0, 200) + '...');
 
                 const testcaseMessage: AgentMessageData = {
-                  id: `testcase_generation_${Date.now()}_${Math.random()}`,
+                  id: `testcase_final_${roundNumber}`,
                   content: finalContent,
                   agentType: 'testcase_agent',
                   agentName: '测试用例专家',
@@ -446,37 +442,24 @@ const TestCasePage: React.FC = () => {
                   roundNumber: roundNumber
                 };
 
-                // 检查是否已经存在相同的消息（避免重复）
                 setAgentMessages(prev => {
-                  const existingIndex = prev.findIndex(msg =>
-                    msg.agentType === 'testcase_agent' &&
-                    msg.roundNumber === roundNumber &&
-                    Math.abs(Date.now() - new Date(msg.timestamp).getTime()) < 10000
+                  // 移除当前轮次和之前轮次的流式消息，添加最终消息
+                  const filtered = prev.filter(msg =>
+                    !msg.id.startsWith('testcase_streaming_') &&
+                    !msg.id.startsWith('testcase_final_')
                   );
-
-                  if (existingIndex >= 0) {
-                    // 更新现有消息
-                    const updated = [...prev];
-                    updated[existingIndex] = { ...updated[existingIndex], content: finalContent };
-                    console.log('📝 更新测试用例生成消息');
-                    return updated;
-                  } else {
-                    // 添加新消息
-                    console.log('📝 添加测试用例生成消息');
-                    return [...prev, testcaseMessage];
-                  }
+                  return [...filtered, testcaseMessage];
                 });
 
-                // 清理该智能体的流式内容
-                setAgentStreamingMap(prev => {
-                  const updated = { ...prev };
-                  delete updated[data.source];
-                  return updated;
-                });
+                // 保留流式内容，不要删除，以备反馈后使用
+                // setAgentStreamingMap(prev => {
+                //   const updated = { ...prev };
+                //   delete updated[data.source || ''];
+                //   return updated;
+                // });
+                console.log('📋 保留agentStreamingMap中的内容以备后续使用');
 
-                // 清空流式显示
                 if (currentAgent === '测试用例专家') {
-                  setStreamingContent('');
                   setCurrentAgent('');
                 }
 
@@ -484,29 +467,139 @@ const TestCasePage: React.FC = () => {
                 setIsComplete(true);
                 setCurrentStep(2);
                 setAnalysisProgress(100);
-                message.success('测试用例生成完成！');
+                const messageType = data.message_type === '测试用例优化' ? '测试用例优化完成！' : '测试用例生成完成！';
+                antMessage.success(messageType);
               }
 
-            } else if (data.message_type === 'streaming_chunk') {
+            } else if (data.type === 'user_input_request') {
+              // 处理用户反馈请求
+              console.log('💬 收到用户反馈请求:', data.content);
+
+              // 在进入反馈阶段前，确保测试用例内容已保存
+              console.log('🔍 检查agentStreamingMap:', agentStreamingMap);
+              console.log('🔍 agentStreamingMap的所有值:', Object.values(agentStreamingMap));
+              console.log('🔍 ref中保存的内容长度:', savedTestcaseContentRef.current.length);
+              console.log('🔍 state中保存的内容长度:', savedTestcaseContent.length);
+
+              // 如果ref中没有内容，尝试从其他地方获取
+              if (!savedTestcaseContentRef.current) {
+                const currentTestcaseContent = Object.values(agentStreamingMap).find(content => content.length > 100) || '';
+                console.log('🔍 从agentStreamingMap找到的测试用例内容长度:', currentTestcaseContent.length);
+
+                if (currentTestcaseContent) {
+                  setSavedTestcaseContent(currentTestcaseContent);
+                  savedTestcaseContentRef.current = currentTestcaseContent;
+                  console.log('💾 保存测试用例内容，长度:', currentTestcaseContent.length);
+                } else {
+                  console.log('⚠️ 没有找到可保存的测试用例内容');
+                  // 尝试从当前消息中查找
+                  const testcaseMsg = agentMessages.find(msg => msg.agentType === 'testcase_agent' && msg.content.length > 100);
+                  if (testcaseMsg) {
+                    setSavedTestcaseContent(testcaseMsg.content);
+                    savedTestcaseContentRef.current = testcaseMsg.content;
+                    console.log('💾 从消息中保存测试用例内容，长度:', testcaseMsg.content.length);
+                  }
+                }
+              } else {
+                console.log('✅ ref中已有保存的测试用例内容，长度:', savedTestcaseContentRef.current.length);
+              }
+
+              const feedbackRequestMessage: AgentMessageData = {
+                id: `feedback_request_${Date.now()}_${Math.random()}`,
+                content: `## 💬 用户反馈请求\n\n${data.content || ''}`,
+                agentType: 'testcase_agent',
+                agentName: '测试用例专家',
+                timestamp: data.timestamp || new Date().toISOString(),
+                roundNumber: roundNumber
+              };
+
+              // 只添加新消息，不覆盖已有消息
+              setAgentMessages(prev => [...prev, feedbackRequestMessage]);
+
+              // 进入反馈阶段，重置loading状态以允许用户输入
+              setCurrentStep(2);
+              setLoading(false); // 重要：重置loading状态
+              setCurrentAgent(''); // 清空当前智能体状态
+              setWaitingForFeedback(true); // 标记正在等待用户反馈
+              setIsComplete(false); // 保持未完成状态，以显示反馈区域
+              antMessage.info('请查看生成的测试用例并提供反馈');
+
+            } else if (data.type === 'streaming_chunk') {
               // 处理流式输出块
-              console.log('🔥 处理streaming_chunk:', data.source);
+              console.log('🔥 处理streaming_chunk:', data.source, '内容:', data.content);
 
-              // 更新当前智能体的流式内容
-              setAgentStreamingMap(prev => ({
-                ...prev,
-                [data.source]: (prev[data.source] || '') + data.content
-              }));
+              // 更新当前智能体的流式内容（累积）
+              setAgentStreamingMap(prev => {
+                const newContent = (prev[data.source || ''] || '') + (data.content || '');
+                const updatedMap = {...prev, [data.source || '']: newContent};
 
-              // 根据智能体来源显示流式输出
-              if (data.source === '需求分析智能体') {
-                setCurrentAgent('需求分析师');
-                setStreamingContent(prev => prev + data.content);
-                setAnalysisProgress(60);
-              } else if (data.source === '测试用例生成智能体') {
-                setCurrentAgent('测试用例专家');
-                setStreamingContent(prev => prev + data.content);
-                setAnalysisProgress(80);
-              }
+                // 根据智能体来源创建或更新流式消息
+                if (data.source === '需求分析智能体') {
+                  setCurrentAgent('需求分析师');
+                  setAnalysisProgress(60);
+
+                  setAgentMessages(prevMessages => {
+                    const streamingMessage: AgentMessageData = {
+                      id: `requirement_streaming_${roundNumber}`,
+                      content: newContent,  // 使用累积内容
+                      agentType: 'requirement_agent',
+                      agentName: '需求分析师',
+                      timestamp: data.timestamp || new Date().toISOString(),
+                      roundNumber: roundNumber
+                    };
+
+                    const existingIndex = prevMessages.findIndex(msg =>
+                      msg.id === `requirement_streaming_${roundNumber}`
+                    );
+
+                    if (existingIndex >= 0) {
+                      const updated = [...prevMessages];
+                      updated[existingIndex] = streamingMessage;
+                      return updated;
+                    } else {
+                      return [...prevMessages, streamingMessage];
+                    }
+                  });
+
+                } else if (data.source === '测试用例生成智能体' || data.source === '测试用例优化智能体') {
+                  setCurrentAgent('测试用例专家');
+                  setAnalysisProgress(80);
+
+                  setAgentMessages(prevMessages => {
+                    const streamingMessage: AgentMessageData = {
+                      id: `testcase_streaming_${roundNumber}`,
+                      content: newContent,  // 使用累积内容
+                      agentType: 'testcase_agent',
+                      agentName: '测试用例专家',
+                      timestamp: data.timestamp || new Date().toISOString(),
+                      roundNumber: roundNumber
+                    };
+
+                    console.log('🎯 当前测试用例专家流式内容长度:', newContent.length);
+
+                    // 实时保存测试用例内容
+                    if (newContent.length > 100) {
+                      setSavedTestcaseContent(newContent);
+                      savedTestcaseContentRef.current = newContent; // 同时保存到ref
+                      console.log('💾 实时保存测试用例内容，长度:', newContent.length);
+                    }
+
+                    const existingIndex = prevMessages.findIndex(msg =>
+                      msg.id === `testcase_streaming_${roundNumber}`
+                    );
+
+                    if (existingIndex >= 0) {
+                      const updated = [...prevMessages];
+                      updated[existingIndex] = streamingMessage;
+                      return updated;
+                    } else {
+                      return [...prevMessages, streamingMessage];
+                    }
+                  });
+                }
+
+                return updatedMap;
+              });
 
             } else if (data.type === 'task_result') {
               // 任务完成
@@ -514,14 +607,14 @@ const TestCasePage: React.FC = () => {
               setIsComplete(true);
               setCurrentStep(2);
               setAnalysisProgress(100);
-              message.success('测试用例生成完成！');
+              antMessage.success('测试用例生成完成！');
               break;
 
             } else if (data.type === 'error') {
               // 错误处理
               console.error('❌ 收到错误消息:', data.content);
-              setStreamError(data.content);
-              message.error('生成过程中出现错误');
+              setStreamError(data.content || '未知错误');
+              antMessage.error('生成过程中出现错误');
               break;
             }
 
@@ -533,9 +626,10 @@ const TestCasePage: React.FC = () => {
     }
   };
 
+  // 生成测试用例
   const generateTestCase = async () => {
     if (!textContent.trim() && selectedFiles.length === 0) {
-      message.warning('请输入文本内容或上传文件');
+      antMessage.warning('请输入文本内容或上传文件');
       return;
     }
 
@@ -544,12 +638,12 @@ const TestCasePage: React.FC = () => {
     const hasFailedFiles = selectedFiles.some(file => file.status === 'error');
 
     if (hasUploadingFiles) {
-      message.warning('请等待文件处理完成');
+      antMessage.warning('请等待文件处理完成');
       return;
     }
 
     if (hasFailedFiles) {
-      message.error('存在处理失败的文件，请重新选择');
+      antMessage.error('存在处理失败的文件，请重新选择');
       return;
     }
 
@@ -557,52 +651,36 @@ const TestCasePage: React.FC = () => {
     setCurrentStep(1);
     setAnalysisProgress(0);
     setStreamError(null);
-    setStreamingContent('');
     setCurrentAgent('');
     setAgentMessages([]);
     setAgentStreamingMap({});
+    setIsComplete(false);
+    setWaitingForFeedback(false); // 重置等待反馈状态
+    setSavedTestcaseContent(''); // 清空保存的测试用例内容
+    savedTestcaseContentRef.current = ''; // 清空ref中的内容
+
+    // 重置滚动状态
+    setAutoScroll(true);
+    setUserScrolled(false);
+
+    console.log('🚀 开始测试用例生成流程，重置所有状态');
+    console.log('📊 初始状态 - currentAgent:', '', 'agentMessages:', []);
 
     try {
       // 步骤1: 先上传文件（如果有文件需要上传）
-      let filePaths: string[] = [];
-
       if (selectedFiles.length > 0) {
         console.log('📁 开始上传文件:', selectedFiles.length, '个');
-
-        // 准备FormData
-        const formData = new FormData();
-        formData.append('user_id', '1'); // 默认用户ID
-
-        selectedFiles.forEach((file, index) => {
-          if (file.originFileObj) {
-            formData.append('files', file.originFileObj);
-            console.log(`📄 添加文件 ${index + 1}:`, file.name);
-          }
-        });
-
-        // 调用上传接口
-        const uploadResponse = await fetch('/api/testcase/upload', {
-          method: 'POST',
-          body: formData,
-        });
-
-        if (!uploadResponse.ok) {
-          throw new Error(`文件上传失败: ${uploadResponse.status}`);
+        const uploadSuccess = await handleMultipleFileUpload();
+        if (!uploadSuccess) {
+          throw new Error('文件上传失败');
         }
-
-        const uploadResult = await uploadResponse.json();
-        console.log('📁 文件上传成功:', uploadResult);
-
-        // 提取文件路径
-        filePaths = uploadResult.files?.map((file: any) => file.filePath) || [];
-        console.log('📎 获得文件路径:', filePaths);
+        setAnalysisProgress(30);
       }
 
-      // 步骤2: 构建生成请求数据 - 使用文件路径而不是文件内容
-      // 如果没有conversation_id，生成一个新的
+      // 步骤2: 构建生成请求数据
       let currentConversationId = conversationId;
       if (!currentConversationId) {
-        currentConversationId = `conv_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+        currentConversationId = uuidv4();
         console.log('🆕 生成新的conversation_id:', currentConversationId);
         setConversationId(currentConversationId);
       }
@@ -610,8 +688,6 @@ const TestCasePage: React.FC = () => {
       const requestData = {
         conversation_id: currentConversationId,
         text_content: textContent.trim() || "",
-        file_paths: filePaths.length > 0 ? filePaths : null,  // 使用文件路径
-        files: null,  // 不再使用文件内容
         round_number: roundNumber,
         enable_streaming: true
       };
@@ -619,7 +695,7 @@ const TestCasePage: React.FC = () => {
       setAnalysisProgress(40);
       console.log('🚀 开始生成测试用例:', requestData);
 
-      // 发送请求 - 与ChatPage对齐的处理方式
+      // 发送请求
       const response = await fetch('/api/testcase/generate/streaming', {
         method: 'POST',
         headers: {
@@ -642,7 +718,7 @@ const TestCasePage: React.FC = () => {
 
     } catch (error: any) {
       console.error('生成测试用例失败:', error);
-      message.error(`生成测试用例失败: ${error.message || '请重试'}`);
+      antMessage.error(`生成测试用例失败: ${error.message || '请重试'}`);
       setCurrentStep(0);
       setAnalysisProgress(0);
       setStreamError(error.message || '网络请求失败');
@@ -651,87 +727,108 @@ const TestCasePage: React.FC = () => {
     }
   };
 
-
-
+  // 提交反馈
   const submitFeedback = async () => {
     if (!userFeedback.trim()) {
-      message.warning('请输入反馈内容');
+      antMessage.warning('请输入反馈内容');
       return;
     }
 
     if (roundNumber >= maxRounds) {
-      message.warning('已达到最大交互轮次');
+      antMessage.warning('已达到最大交互轮次');
       return;
     }
 
     if (!conversationId) {
-      message.error('没有有效的对话ID');
+      antMessage.error('没有有效的对话ID');
       return;
     }
 
     setLoading(true);
     setStreamError(null);
-    setStreamingContent('');
-    setCurrentAgent('');
-    setAgentStreamingMap({});
+    setWaitingForFeedback(false); // 重置等待反馈状态
+    // 不清空 currentAgent 和 agentStreamingMap，保留已有的测试用例内容
 
     try {
-      // 构建反馈数据 - 确保所有字段都符合后端模型要求
-      const feedbackData = {
-        conversation_id: conversationId,
-        feedback: userFeedback.trim(),
-        round_number: roundNumber,
-        previous_testcases: agentMessages
-          .filter(msg => msg.agentName.includes('测试用例') || msg.agentName.includes('优化'))
-          .map(msg => msg.content)
-          .join('\n\n') || ""  // 确保是字符串，不能是undefined
+      console.log('🔄 提交反馈:', userFeedback.trim());
+      console.log('🔍 提交反馈时保存的测试用例内容长度:', savedTestcaseContent.length);
+
+      // 添加用户反馈消息到消息列表
+      const feedbackMessage: AgentMessageData = {
+        id: `user_feedback_${Date.now()}_${Math.random()}`,
+        content: `## 💬 用户反馈\n\n${userFeedback.trim()}`,
+        agentType: 'user_proxy',
+        agentName: '用户代理',
+        timestamp: new Date().toISOString(),
+        roundNumber: roundNumber
       };
 
-      console.log('🔄 提交反馈:', userFeedback.trim());
+      setAgentMessages(prev => [...prev, feedbackMessage]);
 
-      // 发送反馈请求 - 与ChatPage对齐的处理方式
-      const response = await fetch('/api/testcase/feedback/streaming', {
+      // 提交反馈到简单接口
+      const feedbackResponse = await fetch(`/api/testcase/feedback?conversation_id=${encodeURIComponent(conversationId)}&message=${encodeURIComponent(userFeedback.trim())}`, {
+        method: 'GET',
+      });
+
+      if (!feedbackResponse.ok) {
+        throw new Error(`反馈提交失败: ${feedbackResponse.status}`);
+      }
+
+      // 清空用户反馈输入，但先保存当前轮次用于后续请求
+      const currentRound = roundNumber;
+      setUserFeedback('');
+      setRoundNumber(prev => prev + 1);
+      antMessage.success('反馈提交成功，正在处理...');
+
+      // 启动一个新的流式连接来监听智能体的反馈响应
+      // 使用特殊标记表示这是反馈后的监听请求
+      const streamingData = {
+        conversation_id: conversationId,
+        text_content: "FEEDBACK_LISTENING", // 特殊标记，表示这是反馈后的流式监听
+        round_number: currentRound + 1, // 使用新的轮次
+        enable_streaming: true
+      };
+
+      const streamingResponse = await fetch('/api/testcase/generate/streaming', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify(feedbackData),
+        body: JSON.stringify(streamingData),
       });
 
-      if (!response.ok) {
-        throw new Error(`反馈请求失败: ${response.status}`);
+      if (!streamingResponse.ok) {
+        throw new Error(`流式监听失败: ${streamingResponse.status}`);
       }
 
-      const reader = response.body?.getReader();
+      const reader = streamingResponse.body?.getReader();
       if (!reader) {
-        throw new Error('无法获取反馈响应流');
+        throw new Error('无法获取流式响应');
       }
 
-      // 处理反馈的SSE流
+      // 处理流式响应
       await processSSEStream(reader);
 
-      setUserFeedback('');
-      setRoundNumber(prev => prev + 1);
-      message.success('反馈提交成功！');
     } catch (error: any) {
       console.error('提交反馈失败:', error);
-      message.error(`提交反馈失败: ${error.message || '请重试'}`);
+      antMessage.error(`提交反馈失败: ${error.message || '请重试'}`);
       setStreamError(error.message || '反馈提交失败');
     } finally {
       setLoading(false);
     }
   };
 
+  // 停止生成
   const stopGeneration = () => {
     setLoading(false);
     setCurrentStep(0);
     setAnalysisProgress(0);
-    setStreamingContent('');
     setCurrentAgent('');
     setAgentStreamingMap({});
-    message.info('已停止生成');
+    antMessage.info('已停止生成');
   };
 
+  // 重置对话
   const resetConversation = async () => {
     console.log('🔄 开始重置对话');
 
@@ -754,12 +851,12 @@ const TestCasePage: React.FC = () => {
     }
 
     // 生成新的conversation_id
-    const newConversationId = `conv_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    const newConversationId = uuidv4();
     console.log('🆕 生成新的conversation_id:', newConversationId);
 
     // 重置所有状态
     setAgentMessages([]);
-    setConversationId(newConversationId);  // 设置新的conversation_id
+    setConversationId(newConversationId);
     setRoundNumber(1);
     setCurrentStep(0);
     setTextContent('');
@@ -767,550 +864,713 @@ const TestCasePage: React.FC = () => {
     setUserFeedback('');
     setIsComplete(false);
     setAnalysisProgress(0);
-    setStreamingContent('');
     setCurrentAgent('');
     setAgentStreamingMap({});
     setLoading(false);
     setStreamError(null);
+    setWaitingForFeedback(false); // 重置等待反馈状态
+    setSavedTestcaseContent(''); // 清空保存的测试用例内容
+    savedTestcaseContentRef.current = ''; // 清空ref中的内容
 
-    message.success('已重新开始，生成新的对话');
+    // 重置滚动状态
+    setAutoScroll(true);
+    setUserScrolled(false);
+
+    antMessage.success('已重新开始，生成新的对话');
     console.log('🎉 对话重置完成，新conversation_id:', newConversationId);
   };
 
+  // 测试用例生成相关的建议卡片
+  const suggestionCards = [
+    {
+      icon: <FileTextOutlined />,
+      title: "需求文档分析",
+      description: "上传需求文档，AI智能分析功能点和业务逻辑",
+      color: "#f59e0b"
+    },
+    {
+      icon: <CodeOutlined />,
+      title: "测试用例生成",
+      description: "基于需求自动生成完整的测试用例，包含测试步骤和预期结果",
+      color: "#10b981"
+    },
+    {
+      icon: <BulbOutlined />,
+      title: "用例优化建议",
+      description: "根据反馈优化测试用例，提高测试覆盖率和有效性",
+      color: "#8b5cf6"
+    },
+    {
+      icon: <EditOutlined />,
+      title: "交互式改进",
+      description: "支持多轮对话，根据您的反馈持续改进测试用例质量",
+      color: "#ef4444"
+    }
+  ];
+
+  const menuItems = [
+    {
+      key: 'history',
+      icon: <HistoryOutlined />,
+      label: '对话历史',
+    },
+    {
+      key: 'clear',
+      icon: <ClearOutlined />,
+      label: '清除对话',
+      onClick: resetConversation,
+      disabled: agentMessages.length === 0 && !loading
+    },
+    {
+      key: 'export',
+      icon: <DownloadOutlined />,
+      label: '导出结果',
+      disabled: agentMessages.length === 0
+    },
+    {
+      key: 'copy',
+      icon: <CopyOutlined />,
+      label: '复制结果',
+      disabled: agentMessages.length === 0
+    },
+    {
+      key: 'settings',
+      icon: <SettingOutlined />,
+      label: '设置'
+    }
+  ];
+
   return (
-    <PageLayout background="#f8f9fa">
+    <PageLayout background="#f5f5f5" padding="0">
       <style>
         {`
           @keyframes blink {
             0%, 50% { opacity: 1; }
             51%, 100% { opacity: 0; }
           }
+          .glass-effect {
+            background: rgba(255, 255, 255, 0.8);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+          }
+          .gemini-hover {
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+          }
+          .gemini-hover:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 8px 25px rgba(0,0,0,0.15);
+          }
         `}
       </style>
-      <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
-        {/* 页面标题 */}
+      <div style={{ minHeight: 'calc(100vh - 64px)', position: 'relative', background: 'transparent' }}>
         <div style={{
-          background: 'white',
-          padding: '20px 24px',
-          borderBottom: '1px solid #f0f0f0',
-          boxShadow: '0 2px 8px rgba(0,0,0,0.06)'
+          height: 'calc(100vh - 64px)',
+          display: 'flex',
+          flexDirection: 'column',
+          maxWidth: '1400px',
+          margin: '0 auto',
+          padding: '20px',
+          position: 'relative',
+          zIndex: 1
         }}>
-          <Row align="middle" justify="space-between">
-            <Col>
-              <Space size="large">
-                <div style={{
-                  width: 48,
-                  height: 48,
-                  borderRadius: '12px',
-                  background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: 'white',
-                  fontSize: 20,
-                  fontWeight: 'bold',
-                }}>
-                  AI
-                </div>
-                <div>
-                  <Title level={3} style={{ margin: 0, color: '#262626' }}>
-                    需求分析
-                  </Title>
-                  <Text type="secondary">智能分析需求文档，自动生成专业测试用例</Text>
-                </div>
-              </Space>
-            </Col>
-            <Col>
-              <Button
-                icon={<ReloadOutlined />}
-                onClick={resetConversation}
-                disabled={loading}
-                size="large"
-              >
-                重新开始
-              </Button>
-            </Col>
-          </Row>
-        </div>
-
-        {/* 主要内容区域 */}
-        <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
-          {/* 左侧步骤和操作区域 */}
+          {/* Gemini 风格头部 */}
           <div style={{
-            width: 400,
-            background: 'white',
-            borderRight: '1px solid #f0f0f0',
             display: 'flex',
-            flexDirection: 'column'
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            padding: '20px 0',
+            borderBottom: agentMessages.length > 0 || loading ? '1px solid #e8e8e8' : 'none'
           }}>
-            {/* 步骤指示器 */}
-            <div style={{ padding: '24px 24px 0' }}>
-              <div style={{ marginBottom: 24 }}>
-                <div style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  marginBottom: 16,
-                  fontSize: 16,
-                  fontWeight: 600,
-                  color: '#262626'
-                }}>
-                  <div style={{
-                    width: 24,
-                    height: 24,
-                    borderRadius: '50%',
-                    background: currentStep >= 0 ? '#52c41a' : '#d9d9d9',
-                    color: 'white',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontSize: 12,
-                    fontWeight: 'bold',
-                    marginRight: 12
-                  }}>
-                    1
-                  </div>
-                  导入需求文档
-                </div>
-                <div style={{ marginLeft: 36, color: '#8c8c8c', fontSize: 14 }}>
-                  上传需求相关文档资料，填写关键信息
-                </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              <div style={{
+                width: 40,
+                height: 40,
+                borderRadius: '50%',
+                background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: 'white',
+                fontSize: 18,
+                fontWeight: 'bold'
+              }}>
+                T
               </div>
-              <div style={{ marginBottom: 24 }}>
-                <div style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  marginBottom: 16,
-                  fontSize: 16,
-                  fontWeight: 600,
-                  color: '#262626'
-                }}>
-                  <div style={{
-                    width: 24,
-                    height: 24,
-                    borderRadius: '50%',
-                    background: currentStep >= 1 ? '#52c41a' : '#d9d9d9',
-                    color: 'white',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontSize: 12,
-                    fontWeight: 'bold',
-                    marginRight: 12
-                  }}>
-                    2
-                  </div>
-                  输入分析重点
-                </div>
-                <div style={{ marginLeft: 36, color: '#8c8c8c', fontSize: 14 }}>
-                  描述您希望重点关注的测试内容、功能要求、性能要求等
-                </div>
-              </div>
-
-              <div style={{ marginBottom: 24 }}>
-                <div style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  marginBottom: 16,
-                  fontSize: 16,
-                  fontWeight: 600,
-                  color: '#262626'
-                }}>
-                  <div style={{
-                    width: 24,
-                    height: 24,
-                    borderRadius: '50%',
-                    background: currentStep >= 2 ? '#52c41a' : '#d9d9d9',
-                    color: 'white',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontSize: 12,
-                    fontWeight: 'bold',
-                    marginRight: 12
-                  }}>
-                    3
-                  </div>
-                  开始智能分析
-                </div>
-                <div style={{ marginLeft: 36, color: '#8c8c8c', fontSize: 14 }}>
-                  根据文档和需求进行智能分析，生成测试结果
-                </div>
+              <div>
+                <Title level={3} style={{ margin: 0, color: '#262626', fontWeight: 500 }}>
+                  测试用例专家
+                </Title>
+                <Text style={{ color: '#8c8c8c', fontSize: 14 }}>
+                  智能分析需求文档，自动生成专业测试用例
+                </Text>
               </div>
             </div>
 
-            {/* 分隔线 */}
-            <Divider style={{ margin: '0 24px 24px' }} />
-
-            {/* 输入区域 */}
-            <div style={{ flex: 1, padding: '0 24px', overflow: 'auto' }}>
-              {/* 第一步：导入需求文档 */}
-              <div style={{ marginBottom: 32 }}>
-                <div style={{
-                  background: currentStep >= 0 ? '#f6ffed' : '#fafafa',
-                  border: `1px solid ${currentStep >= 0 ? '#b7eb8f' : '#d9d9d9'}`,
-                  borderRadius: 8,
-                  padding: 16
-                }}>
-                  <div style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    marginBottom: 12,
-                    color: currentStep >= 0 ? '#52c41a' : '#8c8c8c'
-                  }}>
-                    <UploadOutlined style={{ marginRight: 8 }} />
-                    <Text strong style={{ color: 'inherit' }}>导入需求文档</Text>
-                  </div>
-
-                  <div style={{ marginBottom: 16 }}>
-                    <FileUpload onFilesChange={handleFilesChange} />
-                  </div>
-
-                  <div style={{ fontSize: 12, color: '#8c8c8c' }}>
-                    支持格式：PDF、Word、Excel、TXT等，最大5个文件
-                  </div>
-                </div>
-              </div>
-
-              {/* 第二步：输入分析重点 */}
-              <div style={{ marginBottom: 32 }}>
-                <div style={{
-                  background: currentStep >= 1 ? '#f6ffed' : '#fafafa',
-                  border: `1px solid ${currentStep >= 1 ? '#b7eb8f' : '#d9d9d9'}`,
-                  borderRadius: 8,
-                  padding: 16
-                }}>
-                  <div style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    marginBottom: 12,
-                    color: currentStep >= 1 ? '#52c41a' : '#8c8c8c'
-                  }}>
-                    <EditOutlined style={{ marginRight: 8 }} />
-                    <Text strong style={{ color: 'inherit' }}>输入分析重点</Text>
-                  </div>
-
-                  <TextArea
-                    value={textContent}
-                    onChange={(e) => setTextContent(e.target.value)}
-                    placeholder="请描述您希望重点关注的测试内容、功能要求、性能要求等..."
-                    rows={4}
-                    disabled={loading}
-                    style={{
-                      border: 'none',
-                      background: 'transparent',
-                      resize: 'none'
-                    }}
-                  />
-                </div>
-              </div>
-
-              {/* 第三步：开始分析 */}
-              <div style={{ marginBottom: 32 }}>
-                <div style={{
-                  background: currentStep >= 2 ? '#f6ffed' : '#fafafa',
-                  border: `1px solid ${currentStep >= 2 ? '#b7eb8f' : '#d9d9d9'}`,
-                  borderRadius: 8,
-                  padding: 16
-                }}>
-                  <div style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    marginBottom: 12,
-                    color: currentStep >= 2 ? '#52c41a' : '#8c8c8c'
-                  }}>
-                    <BulbOutlined style={{ marginRight: 8 }} />
-                    <Text strong style={{ color: 'inherit' }}>AI智能分析</Text>
-                  </div>
-
-                  {loading && (
-                    <div style={{ marginBottom: 16 }}>
-                      <Progress
-                        percent={analysisProgress}
-                        size="small"
-                        status="active"
-                        strokeColor={{
-                          '0%': '#667eea',
-                          '100%': '#764ba2',
-                        }}
-                      />
-                      <div style={{ fontSize: 12, color: '#8c8c8c', marginTop: 8 }}>
-                        正在分析需求文档，生成测试用例...
-                      </div>
-                    </div>
-                  )}
-
-                  {currentStep === 0 && (
-                    <Button
-                      type="primary"
-                      icon={<BulbOutlined />}
-                      onClick={generateTestCase}
-                      loading={loading}
-                      size="large"
-                      disabled={!textContent.trim() && selectedFiles.length === 0}
-                      style={{
-                        width: '100%',
-                        height: 48,
-                        background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
-                        border: 'none',
-                        borderRadius: 8,
-                        fontSize: 16,
-                        fontWeight: 600
-                      }}
-                    >
-                      {loading ? '正在生成...' : 'AI智能分析'}
-                    </Button>
-                  )}
-
-                  {loading && (
-                    <Button
-                      danger
-                      icon={<ReloadOutlined />}
-                      onClick={stopGeneration}
-                      size="large"
-                      style={{
-                        width: '100%',
-                        height: 48,
-                        fontSize: 16,
-                        fontWeight: 600,
-                        borderRadius: 8,
-                        marginTop: 12
-                      }}
-                    >
-                      停止生成
-                    </Button>
-                  )}
-                </div>
-              </div>
-            </div>
-
+            <Dropdown menu={{ items: menuItems }} trigger={['click']}>
+              <Button
+                type="text"
+                icon={<MoreOutlined />}
+                style={{
+                  color: '#595959',
+                  border: '1px solid #d9d9d9',
+                  borderRadius: 20
+                }}
+                className="gemini-hover"
+              />
+            </Dropdown>
           </div>
 
-          {/* 右侧测试用例展示区域 */}
-          <div style={{ flex: 1, background: '#f8f9fa', display: 'flex', flexDirection: 'column' }}>
-            {/* 标题栏 */}
-            <div style={{
-              background: 'white',
-              padding: '20px 24px',
-              borderBottom: '1px solid #f0f0f0',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between'
-            }}>
-              <div>
-                <Title level={4} style={{ margin: 0, color: '#262626' }}>
-                  AI分析结果表
-                </Title>
-                <Text type="secondary">根据需求内容生成的测试用例</Text>
-              </div>
-
-              {agentMessages.length > 0 && (
-                <Space>
-                  <Button icon={<DownloadOutlined />} type="text">
-                    导出
-                  </Button>
-                  <Button icon={<CopyOutlined />} type="text">
-                    复制
-                  </Button>
-                </Space>
-              )}
-            </div>
-
-            {/* 内容区域 */}
-            <div style={{ flex: 1, padding: 24, overflow: 'auto' }}>
-              {agentMessages.length === 0 && !currentAgent ? (
+          {/* 主要内容区域 */}
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', paddingTop: 20 }}>
+            {agentMessages.length === 0 && !loading && !currentAgent ? (
+              /* 欢迎页面 - Gemini 风格 */
+              <div style={{
+                flex: 1,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                textAlign: 'center',
+                padding: '40px 20px'
+              }}>
                 <div style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  height: '100%',
-                  color: '#8c8c8c'
+                  marginBottom: 48,
+                  animation: 'geminiSlideIn 0.8s cubic-bezier(0.4, 0, 0.2, 1)'
                 }}>
-                  <div style={{
-                    width: 120,
-                    height: 120,
-                    borderRadius: '50%',
-                    background: '#f5f5f5',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    marginBottom: 24
+                  <Title level={1} style={{
+                    color: '#262626',
+                    fontSize: 48,
+                    fontWeight: 300,
+                    marginBottom: 16,
+                    background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
+                    WebkitBackgroundClip: 'text',
+                    WebkitTextFillColor: 'transparent'
                   }}>
-                    <FileTextOutlined style={{ fontSize: 48, color: '#d9d9d9' }} />
-                  </div>
-                  <Title level={4} style={{ color: '#8c8c8c', margin: 0 }}>
-                    等待分析结果
+                    你好，我是测试用例专家
                   </Title>
-                  <Text type="secondary" style={{ marginTop: 8 }}>
-                    请先上传需求文档并开始AI分析
+                  <Text style={{
+                    color: '#595959',
+                    fontSize: 18,
+                    display: 'block',
+                    marginBottom: 8
+                  }}>
+                    我可以帮助您分析需求文档，生成专业的测试用例
+                  </Text>
+                  <Text style={{
+                    color: '#8c8c8c',
+                    fontSize: 14
+                  }}>
+                    上传需求文档或描述您的测试需求，开始智能分析
                   </Text>
                 </div>
-              ) : (
-                <div>
-                  {/* 流式内容显示 */}
-                  {currentAgent && (
-                    <div style={{ marginBottom: 24 }}>
+
+                {/* 建议卡片 */}
+                <div style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+                  gap: 16,
+                  width: '100%',
+                  maxWidth: 800,
+                  marginBottom: 40
+                }}>
+                  {suggestionCards.map((card, index) => (
+                    <div
+                      key={index}
+                      className="glass-effect gemini-hover"
+                      style={{
+                        padding: 20,
+                        borderRadius: 16,
+                        cursor: 'pointer',
+                        transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
+                        animationDelay: `${index * 0.1}s`
+                      }}
+                      onClick={() => setTextContent(card.description)}
+                    >
                       <div style={{
                         display: 'flex',
                         alignItems: 'center',
-                        marginBottom: 12,
-                        padding: '8px 12px',
-                        background: '#e6f7ff',
-                        borderRadius: 6,
-                        border: '1px solid #91d5ff'
+                        marginBottom: 12
                       }}>
-                        <RobotOutlined style={{
-                          color: '#1890ff',
-                          marginRight: 8
-                        }} />
-                        <Text strong style={{ color: '#1890ff' }}>
-                          {currentAgent}
-                        </Text>
-                        <Tag color="processing" style={{ marginLeft: 'auto' }}>
-                          正在输出...
-                        </Tag>
-                      </div>
-
-                      <div style={{
-                        marginLeft: 0,
-                        padding: 16,
-                        background: 'white',
-                        borderRadius: 8,
-                        border: '1px solid #f0f0f0',
-                        whiteSpace: 'pre-wrap',
-                        lineHeight: 1.6,
-                        minHeight: 60,
-                        maxWidth: '100%',
-                        overflow: 'hidden',
-                        wordBreak: 'break-word'
-                      }}>
-                        {streamingContent ? (
-                          <MarkdownRenderer content={streamingContent} />
-                        ) : (
-                          <span style={{ color: '#8c8c8c', fontStyle: 'italic' }}>
-                            正在等待输出...
-                          </span>
-                        )}
-                        <span style={{
-                          display: 'inline-block',
-                          width: 8,
-                          height: 16,
-                          background: '#1890ff',
-                          animation: 'blink 1s infinite',
-                          marginLeft: 4
-                        }} />
-                      </div>
-                    </div>
-                  )}
-
-                  {/* AI生成的消息列表 */}
-                  <div style={{ marginBottom: 24 }}>
-                    {agentMessages.map((msg, index) => (
-                      <div key={msg.id} style={{ marginBottom: 24 }}>
                         <div style={{
+                          width: 32,
+                          height: 32,
+                          borderRadius: 8,
+                          backgroundColor: card.color,
                           display: 'flex',
                           alignItems: 'center',
-                          marginBottom: 12,
-                          padding: '8px 12px',
-                          background: getAgentBackground(msg.agentType, msg.agentName),
-                          borderRadius: 6,
-                          border: `1px solid ${getAgentBorderColor(msg.agentType, msg.agentName)}`
+                          justifyContent: 'center',
+                          color: 'white',
+                          marginRight: 12
                         }}>
-                          <RobotOutlined style={{
-                            color: getAgentColor(msg.agentType, msg.agentName),
-                            marginRight: 8
-                          }} />
-                          <Text strong style={{
-                            color: getAgentColor(msg.agentType, msg.agentName)
-                          }}>
-                            {getAgentDisplayName(msg.agentType, msg.agentName)}
-                          </Text>
-                          <Tag
-                            color={getAgentTagColor(msg.agentType, msg.agentName)}
-                            style={{ marginLeft: 'auto' }}
-                          >
-                            第 {msg.roundNumber} 轮
-                          </Tag>
+                          {card.icon}
                         </div>
-
-                        <div style={{
-                          marginLeft: 0,
-                          padding: 16,
-                          background: 'white',
-                          borderRadius: 8,
-                          border: '1px solid #f0f0f0',
-                          whiteSpace: 'pre-wrap',
-                          lineHeight: 1.6,
-                          minHeight: 60,
-                          maxWidth: '100%',
-                          overflow: 'hidden',
-                          wordBreak: 'break-word'
+                        <Text style={{
+                          color: '#262626',
+                          fontWeight: 500,
+                          fontSize: 16
                         }}>
-                          {msg.content ? (
-                            <AgentMessage
-                              agentType={msg.agentType}
-                              agentName={msg.agentName}
-                              content={msg.content}
-                              timestamp={msg.timestamp}
-                              roundNumber={msg.roundNumber}
-                              isExpanded={true}
-                            />
-                          ) : (
-                            <div style={{
-                              color: '#8c8c8c',
-                              fontStyle: 'italic',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              minHeight: 40
-                            }}>
-                              正在生成内容...
-                            </div>
-                          )}
-                        </div>
+                          {card.title}
+                        </Text>
                       </div>
-                    ))}
-                  </div>
-
-                  {/* 用户反馈区域 */}
-                  {currentStep === 2 && !isComplete && (
-                    <div style={{
-                      background: 'white',
-                      padding: 20,
-                      borderRadius: 8,
-                      border: '1px solid #f0f0f0',
-                      marginTop: 24
-                    }}>
-                      <div style={{ marginBottom: 12 }}>
-                        <Text strong>反馈意见 (第 {roundNumber}/{maxRounds} 轮)</Text>
-                      </div>
-                      <TextArea
-                        value={userFeedback}
-                        onChange={(e) => setUserFeedback(e.target.value)}
-                        placeholder="请提出您的修改意见..."
-                        rows={3}
-                        disabled={loading}
-                        style={{ marginBottom: 12 }}
-                      />
-                      <Button
-                        type="primary"
-                        icon={<SendOutlined />}
-                        onClick={submitFeedback}
-                        loading={loading}
-                        disabled={!userFeedback.trim()}
-                        style={{
-                          background: 'linear-gradient(135deg, #11998e 0%, #38ef7d 100%)',
-                          border: 'none',
-                          borderRadius: 6
-                        }}
-                      >
-                        提交反馈
-                      </Button>
+                      <Text style={{
+                        color: '#595959',
+                        fontSize: 14,
+                        lineHeight: 1.5
+                      }}>
+                        {card.description}
+                      </Text>
                     </div>
-                  )}
+                  ))}
                 </div>
-              )}
-            </div>
+              </div>
+            ) : (
+              /* 工作模式 - 单栏布局 */
+              <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+                {/* 操作区域 */}
+                <div style={{
+                  background: 'white',
+                  borderRadius: '20px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  overflow: 'hidden',
+                  marginBottom: 20
+                }}>
+                  {/* 输入区域 - 从上到下排列 */}
+                  <div style={{ padding: '24px', display: 'flex', flexDirection: 'column', gap: 20 }}>
+
+                    {/* 第一步：导入需求文档 */}
+                    <div style={{
+                      background: currentStep >= 0 ? '#f6ffed' : '#fafafa',
+                      border: `1px solid ${currentStep >= 0 ? '#b7eb8f' : '#d9d9d9'}`,
+                      borderRadius: 12,
+                      padding: 20,
+                      transition: 'all 0.3s ease'
+                    }}>
+                      <div style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        marginBottom: 16,
+                        color: currentStep >= 0 ? '#52c41a' : '#8c8c8c'
+                      }}>
+                        <div style={{
+                          width: 32,
+                          height: 32,
+                          borderRadius: '50%',
+                          background: currentStep >= 0 ? '#52c41a' : '#d9d9d9',
+                          color: 'white',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          fontSize: 14,
+                          fontWeight: 'bold',
+                          marginRight: 12
+                        }}>
+                          1
+                        </div>
+                        <UploadOutlined style={{ marginRight: 8, fontSize: 16 }} />
+                        <Text strong style={{ color: 'inherit', fontSize: 16 }}>导入需求文档</Text>
+                      </div>
+
+                      <div style={{ marginLeft: 44, marginBottom: 12 }}>
+                        <FileUpload onFilesChange={handleFilesChange} />
+                      </div>
+
+                      <div style={{ marginLeft: 44, fontSize: 12, color: '#8c8c8c' }}>
+                        支持格式：PDF、Word、Excel、TXT等，最大5个文件
+                      </div>
+                    </div>
+
+                    {/* 第二步：输入分析重点 + AI智能分析 */}
+                    <div style={{
+                      background: currentStep >= 1 ? '#f6ffed' : '#fafafa',
+                      border: `1px solid ${currentStep >= 1 ? '#b7eb8f' : '#d9d9d9'}`,
+                      borderRadius: 12,
+                      padding: 20,
+                      transition: 'all 0.3s ease'
+                    }}>
+                      <div style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        marginBottom: 16,
+                        color: currentStep >= 1 ? '#52c41a' : '#8c8c8c'
+                      }}>
+                        <div style={{
+                          width: 32,
+                          height: 32,
+                          borderRadius: '50%',
+                          background: currentStep >= 1 ? '#52c41a' : '#d9d9d9',
+                          color: 'white',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          fontSize: 14,
+                          fontWeight: 'bold',
+                          marginRight: 12
+                        }}>
+                          2
+                        </div>
+                        <EditOutlined style={{ marginRight: 8, fontSize: 16 }} />
+                        <Text strong style={{ color: 'inherit', fontSize: 16 }}>输入分析重点</Text>
+                      </div>
+
+                      <div style={{ marginLeft: 44 }}>
+                        <TextArea
+                          value={textContent}
+                          onChange={(e) => setTextContent(e.target.value)}
+                          placeholder="请描述您希望重点关注的测试内容、功能要求、性能要求等..."
+                          rows={4}
+                          disabled={loading}
+                          style={{
+                            borderRadius: 8,
+                            resize: 'none',
+                            marginBottom: 16
+                          }}
+                        />
+
+                        {/* AI智能分析按钮和进度 */}
+                        {loading && (
+                          <div style={{ marginBottom: 16 }}>
+                            <Progress
+                              percent={analysisProgress}
+                              size="small"
+                              status="active"
+                              strokeColor={{
+                                '0%': '#667eea',
+                                '100%': '#764ba2',
+                              }}
+                            />
+                            <div style={{ fontSize: 12, color: '#8c8c8c', marginTop: 8 }}>
+                              正在分析需求文档，生成测试用例...
+                            </div>
+                          </div>
+                        )}
+
+                        {!loading ? (
+                          <Button
+                            type="primary"
+                            icon={<BulbOutlined />}
+                            onClick={generateTestCase}
+                            loading={loading}
+                            size="large"
+                            disabled={!textContent.trim() && selectedFiles.length === 0}
+                            style={{
+                              width: '100%',
+                              height: 48,
+                              background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
+                              border: 'none',
+                              borderRadius: 8,
+                              fontSize: 16,
+                              fontWeight: 600
+                            }}
+                          >
+                            开始AI智能分析
+                          </Button>
+                        ) : (
+                          <Button
+                            danger
+                            icon={<ReloadOutlined />}
+                            onClick={stopGeneration}
+                            size="large"
+                            style={{
+                              width: '100%',
+                              height: 48,
+                              fontSize: 16,
+                              fontWeight: 600,
+                              borderRadius: 8
+                            }}
+                          >
+                            停止生成
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* AI分析结果区域 - 移到下面 */}
+                {(agentMessages.length > 0 || currentAgent || loading) && (
+                  <div style={{
+                    background: 'white',
+                    borderRadius: '20px',
+                    padding: '24px',
+                    marginTop: 20
+                  }}>
+                    {/* 标题栏 */}
+                    <div style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      marginBottom: 24,
+                      paddingBottom: 16,
+                      borderBottom: '1px solid #f0f0f0'
+                    }}>
+                      <div>
+                        <Title level={4} style={{ margin: 0, color: '#262626' }}>
+                          AI分析结果
+                        </Title>
+                        <Text type="secondary">根据需求内容生成的测试用例</Text>
+                      </div>
+
+                      {agentMessages.length > 0 && (
+                        <Space>
+                          {/* 滚动控制按钮 */}
+                          {userScrolled && (
+                            <Button
+                              icon={<ArrowDownOutlined />}
+                              type="text"
+                              size="small"
+                              onClick={() => {
+                                setUserScrolled(false);
+                                setAutoScroll(true);
+                                scrollToBottom();
+                              }}
+                              style={{
+                                color: '#1890ff',
+                                border: '1px solid #1890ff'
+                              }}
+                            >
+                              回到底部
+                            </Button>
+                          )}
+                          <Button icon={<DownloadOutlined />} type="text">
+                            导出
+                          </Button>
+                          <Button icon={<CopyOutlined />} type="text">
+                            复制
+                          </Button>
+                        </Space>
+                      )}
+                    </div>
+
+                    {/* 内容区域 */}
+                    <div
+                      ref={scrollContainerRef}
+                      onScroll={handleScroll}
+                      style={{
+                        maxHeight: '60vh',
+                        overflowY: 'auto',
+                        paddingRight: 8
+                      }}
+                    >
+                      {/* AI生成的消息列表 - 显示所有消息 */}
+                      <div style={{ marginBottom: 24 }}>
+                        {agentMessages
+                          .filter(msg =>
+                            msg.agentType === 'user_proxy' ||
+                            msg.agentType === 'requirement_agent' ||
+                            msg.agentType === 'testcase_agent'
+                          )
+                          .map((msg) => {
+                            // 判断是否为流式消息
+                            const isStreaming = msg.id.includes('_streaming_') &&
+                              (msg.id.startsWith('requirement_streaming_') || msg.id.startsWith('testcase_streaming_'));
+
+                            // 判断是否为反馈请求消息
+                            const isFeedbackRequest = msg.id.includes('feedback_request');
+
+                            return (
+                              <div key={msg.id} style={{ marginBottom: 24 }}>
+                                <div style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  marginBottom: 12,
+                                  padding: '8px 12px',
+                                  background: getAgentBackground(msg.agentType),
+                                  borderRadius: 6,
+                                  border: `1px solid ${getAgentBorderColor(msg.agentType)}`
+                                }}>
+                                  <RobotOutlined style={{
+                                    color: getAgentColor(msg.agentType),
+                                    marginRight: 8
+                                  }} />
+                                  <Text strong style={{
+                                    color: getAgentColor(msg.agentType)
+                                  }}>
+                                    {getAgentDisplayName(msg.agentType, msg.agentName)}
+                                  </Text>
+                                  {isStreaming ? (
+                                    <Tag color="processing" style={{ marginLeft: 'auto' }}>
+                                      正在输出...
+                                    </Tag>
+                                  ) : isFeedbackRequest ? (
+                                    <Tag color="orange" style={{ marginLeft: 'auto' }}>
+                                      等待反馈
+                                    </Tag>
+                                  ) : (
+                                    <Tag
+                                      color={getAgentTagColor(msg.agentType)}
+                                      style={{ marginLeft: 'auto' }}
+                                    >
+                                      第 {msg.roundNumber} 轮
+                                    </Tag>
+                                  )}
+                                </div>
+
+                                <div style={{
+                                  padding: 16,
+                                  background: '#f8f9fa',
+                                  borderRadius: 8,
+                                  border: '1px solid #f0f0f0',
+                                  lineHeight: 1.6,
+                                  minHeight: 60
+                                }}>
+                                  <MarkdownRenderer content={msg.content} />
+                                  {isStreaming && (
+                                    <div style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      marginTop: 8
+                                    }}>
+                                      <span style={{
+                                        display: 'inline-block',
+                                        width: 8,
+                                        height: 16,
+                                        background: getAgentColor(msg.agentType),
+                                        animation: 'blink 1s infinite',
+                                        marginRight: 8
+                                      }} />
+                                      <span style={{
+                                        fontSize: 12,
+                                        color: '#8c8c8c'
+                                      }}>
+                                        已输出 {msg.content.length} 字符
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                      </div>
+
+                      {/* 用户反馈区域 */}
+                      {(agentMessages.some(msg => msg.agentType === 'testcase_agent') && waitingForFeedback && roundNumber <= maxRounds) && (
+                        <div style={{
+                          background: '#fff7e6',
+                          padding: 20,
+                          borderRadius: 8,
+                          border: '1px solid #ffd591',
+                          marginTop: 24
+                        }}>
+                          <div style={{ marginBottom: 12 }}>
+                            <Text strong>反馈意见 (第 {roundNumber}/{maxRounds} 轮)</Text>
+                            {loading && (
+                              <Text style={{ marginLeft: 8, color: '#1890ff', fontSize: 12 }}>
+                                正在处理反馈...
+                              </Text>
+                            )}
+                          </div>
+                          <TextArea
+                            value={userFeedback}
+                            onChange={(e) => {
+                              console.log('用户反馈输入:', e.target.value);
+                              setUserFeedback(e.target.value);
+                            }}
+                            placeholder="请提出您的修改意见，或输入'同意'确认当前测试用例..."
+                            rows={3}
+                            disabled={loading}
+                            autoFocus={!loading}
+                            style={{
+                              marginBottom: 12,
+                              backgroundColor: loading ? '#f5f5f5' : 'white',
+                              border: '1px solid #d9d9d9'
+                            }}
+                          />
+                          <Button
+                            type="primary"
+                            icon={<SendOutlined />}
+                            onClick={() => {
+                              console.log('提交反馈按钮点击，反馈内容:', userFeedback);
+                              submitFeedback();
+                            }}
+                            loading={loading}
+                            disabled={!userFeedback.trim() || loading}
+                            style={{
+                              background: 'linear-gradient(135deg, #11998e 0%, #38ef7d 100%)',
+                              border: 'none',
+                              borderRadius: 6
+                            }}
+                          >
+                            {loading ? '处理中...' : '提交反馈'}
+                          </Button>
+                        </div>
+                      )}
+
+                      {/* 完成状态 */}
+                      {isComplete && (
+                        <div style={{
+                          background: '#f6ffed',
+                          padding: 20,
+                          borderRadius: 8,
+                          border: '1px solid #b7eb8f',
+                          marginTop: 24,
+                          textAlign: 'center'
+                        }}>
+                          <CheckCircleOutlined style={{ color: '#52c41a', fontSize: 24, marginBottom: 8 }} />
+                          <div>
+                            <Text strong style={{ color: '#52c41a', display: 'block' }}>
+                              测试用例生成完成！
+                            </Text>
+                            <Text type="secondary" style={{ fontSize: 12 }}>
+                              您可以导出结果或开始新的分析
+                            </Text>
+                          </div>
+                        </div>
+                      )}
+
+                      <div ref={messagesEndRef} />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 输入区域 - 始终显示在欢迎页面 */}
+            {agentMessages.length === 0 && !loading && !currentAgent && (
+              <div style={{
+                backgroundColor: 'white',
+                borderRadius: '20px',
+                padding: '24px',
+                marginTop: '20px'
+              }}>
+                <div style={{ marginBottom: 16 }}>
+                  <Text strong style={{ fontSize: 16 }}>快速开始</Text>
+                </div>
+
+                <div style={{ marginBottom: 16 }}>
+                  <FileUpload onFilesChange={handleFilesChange} />
+                </div>
+
+                <TextArea
+                  value={textContent}
+                  onChange={(e) => setTextContent(e.target.value)}
+                  placeholder="描述您的测试需求，或上传需求文档..."
+                  rows={3}
+                  disabled={loading}
+                  style={{ marginBottom: 16 }}
+                />
+
+                <Button
+                  type="primary"
+                  icon={<BulbOutlined />}
+                  onClick={generateTestCase}
+                  loading={loading}
+                  size="large"
+                  disabled={!textContent.trim() && selectedFiles.length === 0}
+                  style={{
+                    width: '100%',
+                    height: 48,
+                    background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
+                    border: 'none',
+                    borderRadius: 8,
+                    fontSize: 16,
+                    fontWeight: 600
+                  }}
+                >
+                  {loading ? '正在生成...' : '开始AI分析'}
+                </Button>
+              </div>
+            )}
           </div>
         </div>
       </div>
